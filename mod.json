@@ -1,0 +1,12 @@
+{
+  "folium": 1,
+  "id": "album-wall-folia",
+  "name": "3D 专辑墙",
+  "version": "2.3.0",
+  "author": "Zr!no-Genzy",
+  "description": "首页导航末尾新增整页「3D 专辑墙」：把播放队列里的专辑用带厚度的唱片盒排成大圆弧，拖拽/滚轮/方向键滑动，点击两次进入专辑详情页。点击歌曲后留在当前页、不改动播放队列顺序、不改软件的循环/随机等系统设置；播完一首自动播放专辑的下一首，最后一首回到第一首（专辑内连播）。播放列表为空时不显示专辑。",
+  "client": "client.mjs",
+  "preview": "preview.jpg",
+  "permissions": ["playback.control"],
+  "folia": ">=0.8.0"
+}
