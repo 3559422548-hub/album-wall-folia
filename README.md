@@ -10,6 +10,7 @@
 - `client.mjs` — 全部逻辑（Folium 官方接口 + Three.js 场景）
 - `vendor/three.module.js` — Three.js（ESM，已随模组打包，离线可用）
 
+
 ## 启用方法（重要）
 
 > **每次我更新过 `client.mjs`，你都必须在模组面板里重新确认一次。**
@@ -21,6 +22,103 @@
    - 若显示已启用，也请**关掉再打开一次**，强制刷新授权。
 3. 回首页，导航最末尾出现 **「3D 专辑墙」** 标签。
    - 找不到标签时：按 `Ctrl/⌘ + K` 打开命令面板，输入「3D 专辑墙」，用命令打开。
+
+### v34：精简代码（无功能变化）
+
+- 删除迭代过程中遗留的死代码，减少体积、便于审查，**不改变任何已验证功能**：
+  - 详情页舞台背景 `.aw-stage-bg` / `.aw-stage-veil` 早已在 CSS 里 `display:none`，但 JS 仍在给它设 `src` / `onerror`、在封面后到时同步它——整段清除。
+  - 只写不读的状态字段 `wallState.albums`、`coverDiag.okSource`，以及多余的 `albumsForWall` 包装层（墙始终以当前队列为准，直接调 `readAlbums`）。
+  - 共减少约 17 行 / 600+ 字节，版本号升到 2.4.4。
+- 回归验证：正常 / ref 每次变化 / 无封面 三种场景下，详情页打开、点击播放、返回均正常，`errs=0`。
+
+### v33：修「队列里明明有这首歌却提示没有、放不了」
+
+- **根因（三选一，全部兜住）**：
+  1. 个别版本每次刷新队列都会**重新生成 `ref`**，旧代码用 `ref` 比对，瞬间变成「这首歌不在队列里」；
+  2. 点击那一刻宿主**没响应 `getQueue`**（队列大、IPC 忙），读取失败被当成「空队列」；
+  3. 队列刚被宿主整体替换（收藏 / 播放列表切换），旧下标和旧 `ref` 同时失效。
+- **定位改成多级**：`ref` → `id / entityId / songId` → 「标题+艺人+专辑」签名（同名多份时优先原位，其次取最近下标）。
+- **读取加了重试**：队列读空时等 220ms 再读一次；仍读不到才退回「打开页面时记录的下标」直接调 `playQueueItem`。
+- **最后一道兜底**：连下标也没有时，用歌曲 `ref` 直接调 `playSong`；这些都失败才提示，并且提示会说明「当前队列 N 首 / 本专辑 M 首」，区分「宿主暂时没响应」和「真的被移出队列」。
+- **连带修掉一个隐蔽 bug**：连播链的「当前曲目身份」原来另用一套 `ref` 计算（`currentKeyAndState`），一旦 `ref` 重新生成就会误判「换歌」，表现为**点一首却自己往下跳**。现在连播链、高亮、定位统一用同一个稳定签名。
+- **详情页列表为空时**：自动重读一次队列，并按「专辑名忽略大小写/空格」再分组一遍；仍为空则在空态里写出读到的队列首数与专辑名，便于定位。
+- **自检**：`harness.html?refshuffle=1`（每次 `getQueue` 都换 `ref`）、`?queuefail=` / `window.__mockApi.failQueue(n)`（点击时队列不可读）两种场景下，点击播放与连播顺序均正常。
+
+### v32：返回入口移到左上角（低调、不挤标题）
+
+- 返回不再放在左侧曲目列表底部（要滚到底才看见），改为**贴左上角、标题上方**的一行小字：`‹ 返回专辑墙  Esc`。
+- **和背景融合**：无胶囊、无底色、无边框，默认 `opacity .42` 继承正文色；只有悬停时才浮现一层 7% 的极淡圆角底、文字变亮、箭头左移 2px。
+- **不影响专辑标题**：绝对定位、只占 26px 高，不参与文档流，专辑标题仍在原来的 34px 顶部留白处（实测标题 `top=34px`、与入口间距 5px、无重叠）。
+- 窄容器（< 480px）自动收起 `Esc` 键帽，避免这一行变长。
+- 点击空白、按 `Esc`、点这个入口三者都能返回，行为不变。
+
+### v31：修好「找不到宿主模块」→ 本地原封面终于能取到
+
+- **根因**：v30 只靠 `performance.getEntriesByType('resource')` 找宿主 chunk。实测（Chromium/Electron 在 `file://` 页面下）**file:// 的资源根本不进资源时间线**，条目是空的，所以永远报 `chunk-not-loaded`；再加上时间线默认只有 250 条，本来就容易被几百张封面图挤掉。
+- **修复（按可靠性依次尝试）**：
+  1. 模块加载那一刻先 `setResourceTimingBufferSize(8000)` 并立刻抓一次 entry；
+  2. 现场再扫一次 resource timing；
+  3. 扫文档里的 `modulepreload` / `script[src]`；
+  4. 取入口 bundle（`assets/main-*.js`）的源码文本，用 `/FoliumMountHost-[\w-]+\.js/` 反查出 chunk 名，再 `import()` 它 —— 这条在 `file://` 下实测有效，且和宿主用的是同一个 URL，直接命中同一个模块实例；
+  5. 都失败才回退生成封面。
+- **候选封面改为列表逐个试**：`localCoverAssetId`（拼 `folia-cover://`）→ `album.coverUrl` → `onlineMetadata.coverUrl` → `song.cover` → 深搜，最后才是 `describeSong` / `getAlbum`。任何一个解码失败或取色失败（跨源污染）只跳过它，不会把整张专辑判死。
+- **诊断升级**：副标题带 `page=file://N`（协议 + 时间线条目数）、桥接来源（early/perf/dom/bundle）、ref 命中数、歌曲上的 cover 字段、失败环节（blob/img/tex）。
+- **自检**：`harness.html?bundlescan=1` 模拟生产形态（资源时间线为空，只有入口 bundle），验证「正则出 chunk → import → 读 localCoverAssetId → folia-cover:// 取图」整条链路无回退。
+
+### v30：从 `localCoverAssetId` 取本地原封面
+
+- **根因**：宿主里本地歌曲的封面**不在** `album.coverUrl` 上。真实实现是
+  `resolveCoverUrl: e => Uh(e.localCoverAssetId, 512) ?? onlineMetadata.coverUrl`，
+  即先用 `localCoverAssetId`（形如 `sha256:…`）拼出 `folia-cover://asset/<encodeURIComponent(id)>?size=512`。
+  v29 只读 `album.coverUrl`，对绝大多数本地歌曲永远是空值。
+- **修复**：桥接到宿主歌曲对象后，按可靠性依次尝试 `album.coverUrl` → `onlineMetadata.coverUrl`
+  → `song.cover` → `localCoverAssetId` / `coverAssetId` / `localCover.assetId` / `album.localCoverAssetId`
+  拼协议地址 → 深搜兜底；URL 拼法与宿主 `Uh()` 完全一致（`encodeURIComponent` + `?size=512`）。
+- **可诊断**：一张原封面都没拿到时，副标题直接显示链路状态
+  （桥接 ok/失败原因 · ref 命中数 · 歌曲上有哪些 cover 字段 · 来源 · 协议/blob/图片错误）；
+  少数失败时显示「原封面 N/M，K 张用生成封面」。正常时不显示任何额外文字。
+- **验证**：`harness.html?localcover=1` 严格模拟真实宿主形态（`album` 上无 `coverUrl`，只有
+  `localCoverAssetId`），断言 `folia-cover://` 请求数、无异常、无生成封面回退；
+  `?nocover=1` 断言桥接缺失时能给出 `桥接失败:chunk-not-loaded` 的原因。
+
+### v29：修复本地原封面仍不显示
+
+- **根因**：本地封面地址是宿主自定义协议 `folia-cover://asset/sha256:…?size=512`。v28 的封面 URL 过滤器只认 `http/data/blob/file`，把这类地址直接判为无效；即使取到 URL，直接塞给 `<img>` 也会把画布当跨源图污染，取主色 / 建纹理都会失败。
+- **修复**：
+  1. 封面 URL 识别支持 `*-cover` 自定义协议（普通文本如 `Album: Live` 不会被误判）；
+  2. `folia-cover://` 先 `fetch` 成 blob，再用同源 `blob:` URL 解码，画布不再被污染，主色与贴图都正常；
+  3. 只读桥接放宽：不再限定 `source === 'local'`，并在 `album/metadata/tags` 里兜底找封面；origin 为 `null` 时不再误判拒绝。
+- **兜底不变**：桥接不可用、歌曲无封面或加载失败时，仍回退到生成封面。
+- **自检**：副标题显示 **v29**；`harness.html?visible=1&localcover=1` 已在 mock 中用 `folia-cover://` 地址验证「fetch→blob→贴图」整条链路。
+
+### v28：恢复本地歌曲原封面（只读桥接）
+
+- **根因**：公开队列 DTO 只有专辑名，不含封面；`omni.describeSong()` 对本地歌曲固定返回空，所以 v27 只能显示生成封面。
+- **在线歌曲**：继续优先使用公开的 `folium.omni.describeSong()` / `getAlbum()` 获取原封面。
+- **本地歌曲**：经用户明确同意，动态导入宿主已加载的 `FoliumMountHost` 模块，只用其公开 `ref` 解析函数读取现有歌曲对象的 `album.coverUrl`。不修改歌曲对象、队列、设置或文件，也不访问 `folium.internals`。
+- **失败兜底**：桥接不可用、歌曲没有封面或图片加载失败时，仍使用根据专辑名/艺人生成的本地封面。
+- **按需加载**：同一首歌只查询一次，继续沿用最多 4 路并发。
+- **自检**：`harness.html?visible=1&localcover=1` 模拟本地公开接口返回空、但只读桥接有封面，验证详情页恢复原图。
+
+### v26：修复公开队列有歌但专辑墙为空
+
+- **根因**：Folia 公开歌曲 DTO 的 `album` 是字符串，v25 仍按内部对象的 `album.name` 读取，导致所有歌曲被过滤。
+- **修复**：统一兼容 `album: "专辑名"` 与 `{name/title}`，按专辑名分组；公开 DTO 不含封面和时长，因此根据专辑名/艺人生成稳定的本地封面，时长留空。
+- **测试**：harness 的公开 DTO 已改成真实结构（字符串 album、无封面/时长字段）。
+
+### v25：只使用公开 API，所有 DOM 限制在页签容器内
+
+- **移除私有依赖**：队列改由 `folium.playback.getQueue()` 分页读取；当前歌曲、播放状态和进度只由 `getState()` 读取。不再访问 `folium.internals`，便于后续适配已移除该私有入口的 Folium 2。
+- **资源完全本地化**：Three.js r160 ESM 放在 `vendor/three.module.js`，随模组目录一起加载，不依赖 npm 包或宿主资源。
+- **遵守容器边界**：页面、错误提示、样式都只写入 `homeTabs.register()` 提供的 `container`；不写 `document.head` / `document.body`，也不向 ShadowRoot 注入节点。
+- **不改宿主文件**：不写 Folia 配置、`localStorage`、`window.electron.*` 或任何应用安装文件。
+- **自检**：harness 在不提供 `internals`、且公开 DTO 使用字符串专辑名的 mock 下验证专辑展示、连播和唱臂；本地原封面另用 `localcover=1` 场景验证。
+
+### 唱臂落下逻辑 + 提前 30 秒入队
+
+- **放下唱臂 = 播放本专辑**：在专辑详情页点下唱臂（落下）时，若刚暂停的歌正是本专辑曲目，则**从暂停处续播**（不重新选曲）；若是别的歌 / 无歌，则**播放本专辑第一首**并建立连播链。抬起唱臂 = 暂停（保留进度）。
+- **提前 30 秒把下一首加入播放列表**：播放专辑曲目时，进度进入最后 30 秒，就用官方 `enqueue` 把**本专辑下一首**加入 Folia 播放列表（最后一首回首）；每首只入队一次。播完的衔接仍由原有连播检测兜底，确保不因宿主未自然接上而断播。
+- **说明**：Folia 没有「插到当前歌正后方」的可靠 API（`replaceQueue` 实测会被宿主拒绝），因此入队采用官方 `enqueue` 追加到列表末尾，不改队列顺序、不改软件系统设置。`harness.html?visible=1&armtest` 验证续播 / 提前入队，均通过、无错误。
 
 ### v23：换回「点击留在原处 + 专辑内连播」——不再改动播放队列
 
@@ -172,10 +270,10 @@
 
 ### 自检标记
 
-页面左上角副标题会显示 **「v23 · 播放队列里的专辑 …」**：
+页面左上角副标题会显示 **「v29 · 播放队列里的专辑 …」**：
 
-- **看得到「v23」** → 新代码已在运行：墙只显示真实播放队列里的专辑（空播放列表显示 0 张）；进专辑不改播放队列、不改系统设置，点一首播完自动播专辑下一首、最后一首回到第一首；返回墙保留位置、滑动无限绕圈，进专辑时唱片先停住、开始播放才转。底部用 Folia 原生控制栏/进度条/小组件，按原生播放/暂停键唱臂随之落下/抬起、唱片转/停。
-- **看不到「v23」** → Folia 还在跑旧代码或模组没被授权加载 → 回到第 1~2 步重新确认。
+- **看得到「v29」** → 新代码已在运行：墙只显示真实播放队列里的专辑（空播放列表显示 0 张）；进专辑不改播放队列、不改系统设置，点一首播完自动播专辑下一首、最后一首回到第一首；返回墙保留位置、滑动无限绕圈，进专辑时唱片先停住、开始播放才转。底部用 Folia 原生控制栏/进度条/小组件，按原生播放/暂停键唱臂随之落下/抬起、唱片转/停。
+- **看不到「v29」** → Folia 还在跑旧代码或模组没被授权加载 → 回到第 1~2 步重新确认。
 
 > 墙的专辑完全来自播放队列：要让一张专辑出现在墙上，先在 Folia 里把它的歌加入播放列表。空播放列表时显示空状态，不显示任何专辑。
 - v6 新增了 `playback.control` 权限，授权对话框里会多出一条「播放控制」，请一并允许。
@@ -196,8 +294,8 @@
 
 ## 数据与封面
 
-- 专辑来自**当前播放队列**：读 `folium.internals.stores.playback.getState().playQueue`，按 `album.id` / `album.name` 去重分组，取真实的专辑名、艺人和 `album.coverUrl`。
-- 队列为空时回退到 19 张内置示例封面。
+- 专辑来自**当前播放队列**：只用公开接口 `folium.playback.getQueue({offset,limit})` 分页读全，再按专辑名去重分组。
+- 封面：在线歌曲优先 `folium.omni.describeSong()` / `getAlbum()`；本地歌曲经只读桥接读取宿主已有歌曲对象上的 `localCoverAssetId` 拼 `folia-cover://` 地址。两者都取不到时回退到本地生成封面。
 
 ### 封面加载策略（293 张也能秒开）
 
@@ -206,7 +304,7 @@
 1. **先建盒子再抓图**：进去先用「专辑名 → 稳定色相」的纯色占位把整排唱片盒立刻画出来，零画布、零贴图，页面秒开。
 2. **只加载视野附近的**：以当前居中专辑为中心 ±14 张，最多 **4 路并发**，滑到新位置再补下一批。
 3. **加载到就换上去**：真实封面贴到正面/背面，同时用封面主色重绘书脊并写竖排「艺人·专辑」。
-4. **失败不阻塞**：单张 8 秒超时即放弃，书脊仍有颜色和文字。若全部失败（多见于应用 CSP 拦截外链图片），副标题会提示「封面被应用拦截，显示为色块」。
+4. **失败不阻塞**：单张 8 秒超时即放弃，书脊仍有颜色和文字。全部失败时副标题会写出链路诊断（桥接 / 字段 / 协议 / blob / 图片哪一环断了）；少数失败时只显示「原封面 N/M」。
 
 
 ## 效果与操作
@@ -215,8 +313,9 @@
 
 ## 兼容性说明
 
-- 使用 `folium.internals`（仅在 manifest 声明 `folium: 1` 时可用），宿主是 Folia 0.8.2。若将来迁到 Folium 2，`internals` 会被移除，届时需要改用公开接口读取队列（封面可能缺失，但页面仍可用）。
-- 画面挂在 mount 给的宿主页签 `container` 内（`data-album-wall-root="1"`，v16 起不再是 body 顶层固定层），不查询/修改宿主其他 DOM；这样 Folia 原生控制栏/进度条/小组件保持在最上层。卸载时释放监听器、纹理、几何体和 WebGL 上下文并移除该层。
+- 只用公开接口（`playback.getQueue/getState/playQueueItem/enqueue/play/pause`、`events.on`、`omni.describeSong/getAlbum`、`registries.homeTabs`），**不访问 `folium.internals`**；宿主是 Folia 0.8.2。
+- 本地封面是公开 DTO 里唯一拿不到的信息：经用户明确同意，用**只读桥接**（动态 import 宿主已加载的 `FoliumMountHost-*.js`，调用其 ref→歌曲对象函数）读取 `localCoverAssetId` 等封面字段。只读，不改队列、不改设置、不写文件；桥接不可用时自动回退生成封面，页面照常工作。
+- 画面挂在 mount 给的宿主页签 `container` 内（`data-album-wall-root="1"`），样式只作用于这个容器，不查询/修改宿主其他 DOM，也不改宿主文件；这样 Folia 原生控制栏/进度条/小组件保持在最上层。卸载时释放监听器、纹理、几何体和 WebGL 上下文并移除该层。
 
 ## 如果要改
 

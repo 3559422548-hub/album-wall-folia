@@ -3,9 +3,13 @@
 // 用官方 folium.registries.homeTabs 在首页导航末尾加一个整页；
 // 页面里用 Three.js 把「播放队列里的真实专辑」排成带厚度的 3D 唱片盒。
 //
-// 数据：folium.internals.stores.playback.getState().playQueue（宿主自己也在用的同一份），
-//       每首歌的 album = { id, name, coverUrl, ... }；按 album 名/ID 去重分组。
-//       播放列表为空时不显示任何专辑；单张专辑缺封面时用内置示例图兜底。
+// 数据：仅使用公开的 folium.playback.getQueue() / getState() 接口。
+//       公开歌曲 DTO 的 album 是字符串（不是内部对象），且不包含封面/时长；
+//       因此按专辑名分组，在线歌曲通过公开的 folium.omni.describeSong/getAlbum 取封面。
+//       本地歌曲的公开 DTO 不含封面，按用户明确授权，使用只读桥接从宿主已有歌曲对象
+//       读取 localCoverAssetId（host 源码 local.resolveCoverUrl = Uh(localCoverAssetId, 512)），
+//       再拼成 folia-cover://asset/sha256%3A…?size=512；不修改该对象、队列、设置或文件。
+//       本地生成封面仅作兜底。
 //
 // 全部写在自己的 container 里，不查询/改动宿主 DOM。
 // 专辑详情页只调用官方播放接口切歌，不改动播放队列顺序、不改软件系统设置。
@@ -28,10 +32,41 @@ const SAMPLE = [
   cover: `https://picsum.photos/seed/albumwall-${i}/480/480`,
 }));
 
+// 把 Folium 里的文本字段统一归一成可读字符串。
+// 宿主可能给字符串，也可能给 {name} / {title} / 对象数组；直接塞进
+// textContent / 模板串会得到 "[object Object]"，这里一次性剥平。
+function textOf(v) {
+  if (v == null) return '';
+  if (typeof v === 'string') return v.trim();
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  if (Array.isArray(v)) return v.map(textOf).filter(Boolean).join(', ');
+  if (typeof v === 'object') {
+    for (const k of ['name', 'title', 'artist', 'text', 'value']) {
+      if (v[k] != null) { const s = textOf(v[k]); if (s) return s; }
+    }
+  }
+  return '';
+}
+
 const label = (zh, en) => ({ 'zh-CN': zh, en });
 
 // 页面上可见的版本标记：用于确认 Folia 实际运行的是哪一份代码
-const MOD_VERSION = 'v23';
+const MOD_VERSION = 'v34';
+
+// 资源时间线默认只留 250 条，宿主 chunk 很容易被几百张封面图挤掉，
+// 之后再也找不到它就取不到本地封面。所以模块一加载就扩容，并立刻抓一次。
+const MOUNT_HOST_RE = /(FoliumMountHost-[A-Za-z0-9_-]+\.js)/;
+const EARLY_MOUNT_HOST_URL = (() => {
+  try {
+    if (typeof performance === 'undefined') return '';
+    if (typeof performance.setResourceTimingBufferSize === 'function') {
+      performance.setResourceTimingBufferSize(8000);
+    }
+    const entries = performance.getEntriesByType ? (performance.getEntriesByType('resource') || []) : [];
+    const hit = entries.find(e => typeof e.name === 'string' && MOUNT_HOST_RE.test(e.name));
+    return hit ? hit.name : '';
+  } catch (_) { return ''; }
+})();
 
 // Three.js 动态加载（只加载一次）
 let threePromise = null;
@@ -40,28 +75,53 @@ function loadThree() {
   return threePromise;
 }
 
-// 读取当前播放队列（每次调用都拿最新状态）
+// 读取当前播放队列（每次调用都通过公开 API 拿最新状态，并分页读全）。
+// 不使用 folium.internals：它是宿主私有实现，Folium 2 已移除该入口。
 function readQueue(folium) {
-  try {
-    const snap = folium.internals && folium.internals.stores &&
-      folium.internals.stores.playback && folium.internals.stores.playback.getState &&
-      folium.internals.stores.playback.getState();
-    const q = snap && snap.playQueue;
-    if (Array.isArray(q)) return q;
-  } catch (_) {}
-  return [];
+  return readPublicDtos(folium) || [];
 }
 
-// 专辑分组 key（与队列歌曲的 album 字段对应）
-function albumKeyOf(song) {
+// 兼容公开 DTO 的 album 字符串，以及未来可能提供的 {id,name/title} 对象。
+function albumNameOf(song) {
   const al = song && song.album;
-  if (!al) return null;
-  const name = typeof al.name === 'string' ? al.name.trim() : '';
-  if (!name) return null;
-  return (al.id || al.entityId) ? `id:${al.id || al.entityId}` : `name:${name}`;
+  return textOf(typeof al === 'string' ? al : (al && (al.name || al.title)));
 }
 
-// 取真实专辑：播放队列按专辑分组（优先 album.id，其次 name）
+// 专辑分组 key：公开 DTO 没有专辑 ID，因此以专辑名分组。
+function albumKeyOf(song) {
+  const name = albumNameOf(song);
+  return name ? `name:${name}` : null;
+}
+
+// 公开播放接口不返回封面；按专辑名/艺人生成稳定的本地专辑封面（仅兜底）。
+function generatedAlbumCover(title, artist) {
+  try {
+    let hash = 0;
+    const seed = `${title}|${artist}`;
+    for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+    const hue = hash % 360;
+    const c = document.createElement('canvas');
+    c.width = c.height = 480;
+    const x = c.getContext('2d');
+    const grad = x.createLinearGradient(0, 0, 480, 480);
+    grad.addColorStop(0, `hsl(${hue},52%,48%)`);
+    grad.addColorStop(1, `hsl(${(hue + 55) % 360},46%,24%)`);
+    x.fillStyle = grad; x.fillRect(0, 0, 480, 480);
+    x.fillStyle = 'rgba(255,255,255,.14)';
+    x.beginPath(); x.arc(380, 90, 180, 0, Math.PI * 2); x.fill();
+    x.fillStyle = 'rgba(255,255,255,.92)';
+    x.textAlign = 'center';
+    x.font = '700 34px sans-serif';
+    const chars = Array.from(title || '未知专辑');
+    const lines = chars.length > 12 ? [chars.slice(0, 12).join(''), chars.slice(12, 24).join('')] : [chars.join('')];
+    lines.forEach((line, i) => x.fillText(line, 240, 250 + i * 46, 410));
+    x.font = '500 20px sans-serif'; x.fillStyle = 'rgba(255,255,255,.72)';
+    x.fillText((artist || '').slice(0, 28), 240, 330, 410);
+    return c.toDataURL('image/png');
+  } catch (_) { return ''; }
+}
+
+// 取真实专辑：播放队列按专辑名分组，并保留一首代表歌曲用于公开接口补全封面。
 function readAlbums(folium) {
   const groups = [];
   const seen = new Map();
@@ -69,45 +129,396 @@ function readAlbums(folium) {
     for (const s of readQueue(folium)) {
       const key = albumKeyOf(s);
       if (!key || seen.has(key)) continue;
-      const al = s.album;
-      const name = al.name;
-      const coverUrl = (al && (al.coverUrl || al.cover)) || s.coverUrl || '';
+      const name = albumNameOf(s);
+      const artist = textOf(s.artist || (Array.isArray(s.artists) ? s.artists[0] : ''));
+      const directCover = coverUrlOf(s.album) || coverUrlOf(s);
+      const fallbackCover = generatedAlbumCover(name, artist);
       seen.set(key, groups.length);
-      groups.push({ key, title: name, artist: (s.artist || (Array.isArray(s.artists) ? s.artists[0] : '')) || '', cover: coverUrl });
+      groups.push({
+        key, title: name, artist, song: s,
+        cover: directCover || fallbackCover,
+        fallbackCover,
+        originalCoverResolved: !!directCover,
+      });
     }
-  } catch { /* 内部 store 不可用时按空队列处理 */ }
+  } catch { /* 公开队列不可用时按空队列处理 */ }
   // 没有播放列表就不显示任何专辑（不再回退内置示例假专辑）。
   if (groups.length === 0) return [];
-  // 真实专辑若缺封面，用同序号占位图兜底；专辑本身仍是队列里的真数据
-  return groups.map((g, i) => (g.cover ? g : { ...g, cover: SAMPLE[i % SAMPLE.length].cover }));
+  // 极旧宿主连本地封面也生成失败时，才使用占位图。
+  return groups.map((g, i) => (g.cover ? g : { ...g, cover: SAMPLE[i % SAMPLE.length].cover, fallbackCover: SAMPLE[i % SAMPLE.length].cover }));
+}
+
+// 公开接口可能返回 coverUrl / cover / artwork / picture，统一取第一个可用 URL。
+// 本地歌曲的封面是宿主自定义协议 `folia-cover://asset/sha256%3A…?size=512`
+// （宿主源码：local.resolveCoverUrl = e => Uh(e.localCoverAssetId, 512)），
+// 所以除 http/data/blob/file 外，也接受 *-cover 这类专用协议；普通文本
+// （如 "Album: Live"）不会被误判成 URL。
+const COVER_URL_RE = /^(https?|data|blob|file|[a-z][a-z0-9+.-]*-cover):/i;
+const isCoverUrl = (s) => COVER_URL_RE.test(s);
+
+// 宿主本地封面资源 id：形如 sha256:<64 hex>（localCoverAssets.cjs 里就是这个格式）。
+// 个别版本可能只存 64 位十六进制，这里一并接受，拼协议时按原样 encode。
+const COVER_ASSET_ID_RE = /^(sha256:)?[0-9a-f]{64}$/i;
+const localCoverProtocolUrl = (id, size = 512) =>
+  `folia-cover://asset/${encodeURIComponent(id)}?size=${size}`;
+
+// 只读诊断：v30 起在原封面取不到时，把「桥接 / ref / 字段 / 来源 / 加载」四段状态
+// 直接写进副标题，这样下一次复现就能一眼看出卡在哪一步，不用再猜。
+const coverDiag = {
+  bridge: 'pending',   // pending | ok | fail
+  bridgeError: '',
+  bridgeVia: '',       // perf | dom | bundle —— 从哪找到的宿主模块
+  refHit: 0,
+  refMiss: 0,
+  fields: '',
+  source: '',
+  url: '',
+  blobError: '',
+  imgError: '',
+  textureError: '',
+  logged: false,
+};
+
+function coverDiagText() {
+  let env = '';
+  try {
+    const n = (performance.getEntriesByType('resource') || []).length;
+    env = `page=${location.protocol}//${n}`;
+  } catch (_) {}
+  const bridge = coverDiag.bridge === 'ok'
+    ? `桥接OK${coverDiag.bridgeVia ? `(${coverDiag.bridgeVia})` : ''}`
+    : coverDiag.bridge === 'pending'
+      ? '桥接待命'
+      : `桥接失败:${coverDiag.bridgeError || 'unknown'}`;
+  const ref = coverDiag.refHit || coverDiag.refMiss
+    ? `ref ${coverDiag.refHit}中/${coverDiag.refMiss}空`
+    : 'ref 未调用';
+  const src = coverDiag.source || '无来源';
+  const url = coverDiag.url ? coverDiag.url.replace(/^([a-z][a-z0-9+.-]*:).*$/i, '$1…') : '无URL';
+  const bad = [
+    coverDiag.blobError ? `blob:${coverDiag.blobError}` : '',
+    coverDiag.imgError ? `img:${coverDiag.imgError}` : '',
+    coverDiag.textureError ? `tex:${coverDiag.textureError}` : '',
+  ].filter(Boolean).join(' ');
+  return `${env} · ${bridge} · ${ref} · 字段=${coverDiag.fields || '—'} · 来源=${src} ${url}${bad ? ` · ${bad}` : ''}`;
+}
+
+function coverUrlOf(v) {
+  if (!v) return '';
+  if (typeof v === 'string') {
+    const s = v.trim();
+    return isCoverUrl(s) ? s : '';
+  }
+  if (Array.isArray(v)) {
+    for (const x of v) { const s = coverUrlOf(x); if (s) return s; }
+    return '';
+  }
+  for (const k of ['coverUrl', 'cover', 'artwork', 'artworkUrl', 'picture', 'image', 'url']) {
+    const s = coverUrlOf(v[k]);
+    if (s) return s;
+  }
+  return '';
+}
+
+// 同一首歌的原封面只向宿主查询一次；describeSong 是同步公开接口，getAlbum 作为兜底。
+const originalCoverCache = new Map();
+let localCoverBridgePromise = null;
+
+// 宿主 chunk 名字带 hash，不能写死。按可靠性依次找它的真实地址：
+//   0) 模块加载那一刻抓到的（最可靠，早于封面图挤爆时间线缓冲）
+//   1) resource timing 现场再扫一次
+//   2) 文档里的 modulepreload / script 标签
+//   3) 取入口 bundle 源码，从 Vite 的依赖表里正则出 `FoliumMountHost-xxxx.js`
+function mountHostFromDom() {
+  const nodes = document.querySelectorAll('link[rel="modulepreload"], link[rel="preload"], script[src]');
+  for (const n of nodes) {
+    const url = n.href || n.src || '';
+    if (typeof url === 'string' && MOUNT_HOST_RE.test(url)) return url;
+  }
+  return '';
+}
+
+function entryBundleUrl() {
+  const scripts = [...document.querySelectorAll('script[type="module"][src]')].map(s => s.src);
+  if (!scripts.length) return '';
+  const boot = scripts.find(u => /(bootstrap|main|index)-[^/]+\.js/.test(u));
+  return boot || scripts[0] || '';
+}
+
+async function mountHostFromBundle() {
+  const entry = entryBundleUrl();
+  if (!entry || typeof fetch !== 'function') return '';
+  try {
+    const res = await fetch(entry, { credentials: 'omit' });
+    if (!res || !res.ok) return '';
+    const text = await res.text();
+    const m = MOUNT_HOST_RE.exec(text);
+    return m ? new URL('./' + m[1], entry).href : '';
+  } catch (_) { return ''; }
+}
+
+async function findMountHostUrl() {
+  if (EARLY_MOUNT_HOST_URL) return { url: new URL(EARLY_MOUNT_HOST_URL, location.href).href, via: 'early' };
+  try {
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      const hit = (performance.getEntriesByType('resource') || [])
+        .find(e => typeof e.name === 'string' && MOUNT_HOST_RE.test(e.name));
+      if (hit) return { url: new URL(hit.name, location.href).href, via: 'perf' };
+    }
+  } catch (_) {}
+  const dom = mountHostFromDom();
+  if (dom) return { url: dom, via: 'dom' };
+  const bundle = await mountHostFromBundle();
+  if (bundle) return { url: bundle, via: 'bundle' };
+  return null;
+}
+
+// Folia 的公开歌曲 DTO 不包含本地封面。经用户明确同意，只导入宿主已经加载的
+// FoliumMountHost 模块，调用它导出的 ref 解析函数（宿主自己的 hu = ref → 内部歌曲对象），
+// 读取现有歌曲对象上的封面信息。不访问 folium.internals、不扫描/修改全局 DOM，
+// 也不改写任何宿主状态。
+function getLocalCoverBridge() {
+  if (localCoverBridgePromise) return localCoverBridgePromise;
+  localCoverBridgePromise = (async () => {
+    try {
+      const found = await findMountHostUrl();
+      if (!found) {
+        coverDiag.bridge = 'fail'; coverDiag.bridgeError = 'chunk-not-loaded';
+        localCoverBridgePromise = null;
+        return null;
+      }
+      const url = new URL(found.url, location.href);
+      const bridge = await import(url.href);
+      if (typeof bridge.c !== 'function') {
+        coverDiag.bridge = 'fail'; coverDiag.bridgeError = 'no-export-c';
+        return null;
+      }
+      coverDiag.bridge = 'ok';
+      coverDiag.bridgeError = '';
+      coverDiag.bridgeVia = found.via;
+      return bridge.c;
+    } catch (err) {
+      coverDiag.bridge = 'fail';
+      coverDiag.bridgeError = String((err && (err.message || err.name)) || 'import-failed').slice(0, 60);
+      localCoverBridgePromise = null;
+      return null;
+    }
+  })();
+  return localCoverBridgePromise;
+}
+
+// 宿主把本地封面放在 album.coverUrl（folia-cover://…）；元数据解析插件也可能把它
+// 放在 metadata/tags 里，这里做一次浅层兜底搜索。
+function deepCoverUrl(v, depth) {
+  if (!v || depth > 3) return '';
+  if (typeof v === 'string') return isCoverUrl(v.trim()) ? v.trim() : '';
+  if (typeof v !== 'object') return '';
+  for (const k of ['coverUrl', 'cover', 'artwork', 'artworkUrl', 'picture', 'image', 'album', 'metadata', 'tags']) {
+    const r = deepCoverUrl(v[k], depth + 1);
+    if (r) return r;
+  }
+  return '';
+}
+
+// 宿主内部歌曲对象上所有可能给出封面的字段，按可靠性排序。
+// 关键一条：本地歌曲的 album.coverUrl 常常是空的（或只在“用在线封面”时才有），
+// 真正的资源 id 在 localCoverAssetId 上，必须自己拼协议地址。
+function hostSongCoverCandidates(song) {
+  const out = [];
+  const seen = new Set();
+  const add = (value, source) => {
+    const url = typeof value === 'string' ? value.trim() : '';
+    if (!url || !isCoverUrl(url) || seen.has(url)) return;
+    seen.add(url);
+    out.push({ url, source });
+  };
+  if (!song) return out;
+  // 本地资源 id 最可靠：它一定对应磁盘上已经存好的封面文件，且走的是宿主自己的
+  // 协议（corsEnabled + supportFetchAPI），取色/贴图都不会被污染。所以排最前。
+  const ids = [
+    ['localCoverAssetId', song.localCoverAssetId],
+    ['coverAssetId', song.coverAssetId],
+    ['localCover.assetId', song.localCover && song.localCover.assetId],
+    ['album.localCoverAssetId', song.album && song.album.localCoverAssetId],
+  ];
+  for (const [source, id] of ids) {
+    if (typeof id !== 'string') continue;
+    const trimmed = id.trim();
+    if (!COVER_ASSET_ID_RE.test(trimmed)) continue;
+    add(localCoverProtocolUrl(trimmed, 512), source);
+  }
+  add(coverUrlOf(song.album && song.album.coverUrl), 'album.coverUrl');
+  add(coverUrlOf(song.onlineMetadata && song.onlineMetadata.coverUrl), 'onlineMetadata.coverUrl');
+  add(coverUrlOf(song.cover), 'song.cover');
+  add(deepCoverUrl(song, 0), 'deep');
+  return out;
+}
+
+// 返回宿主歌曲对象上的**全部**候选封面（按可靠性排序），而不是只取第一个：
+// 第一个可能是在线元数据里的 https 地址，取不到时还要能退回本地资源 id。
+async function readLocalCoverCandidates(ref) {
+  try {
+    const resolveRef = await getLocalCoverBridge();
+    if (!resolveRef) return [];
+    const song = resolveRef(ref);
+    if (!song) { coverDiag.refMiss++; return []; }
+    coverDiag.refHit++;
+    if (!coverDiag.fields) {
+      try {
+        const keys = Object.keys(song).filter(k => /cover|art/i.test(k));
+        coverDiag.fields = (keys.length ? keys.join(',') : '(无 cover 字段)').slice(0, 60);
+      } catch (_) {}
+    }
+    return hostSongCoverCandidates(song);
+  } catch (_) {
+    return [];
+  }
+}
+
+// 候选清单按「先公开接口、再只读桥接、最后 getAlbum」排列，去重后交给调用方逐个试。
+// 只要有一个能真正解码成功就用它，全部失败才回退本地生成封面。
+async function resolveCoverCandidates(folium, album) {
+  const ref = album && album.song && album.song.ref;
+  const out = [];
+  const seen = new Set();
+  const push = (url, source) => {
+    const s = typeof url === 'string' ? url.trim() : '';
+    if (!s || !isCoverUrl(s) || seen.has(s)) return;
+    seen.add(s);
+    out.push({ url: s, source });
+  };
+  if (!ref) return out;
+  if (originalCoverCache.has(ref)) {
+    const hit = originalCoverCache.get(ref);
+    if (hit && hit.length) return hit;
+  }
+  // 本地歌曲优先用桥接到的本地资源（`folia-cover://`，一定有图、同源可取色）；
+  // describeSong 对本地歌曲有时会给一个在线 https 地址，那种图经常被 CSP/跨源挡住，
+  // 所以排在本地资源之后。在线歌曲没有本地资源，自然落到 describeSong。
+  for (const c of await readLocalCoverCandidates(ref)) push(c.url, c.source);
+  try {
+    if (folium.omni && typeof folium.omni.describeSong === 'function') {
+      const dto = folium.omni.describeSong(album.song);
+      push(coverUrlOf(dto), 'describeSong');
+    }
+  } catch (_) {}
+  if (out.length === 0) {
+    try {
+      if (folium.omni && typeof folium.omni.getAlbum === 'function') {
+        const result = await Promise.race([
+          folium.omni.getAlbum(album.song),
+          new Promise(resolve => setTimeout(() => resolve(null), 4000)),
+        ]);
+        push(coverUrlOf(result), 'getAlbum');
+      }
+    } catch (_) {}
+  }
+  if (out.length) {
+    coverDiag.source = out.map(c => c.source).join('→').slice(0, 60);
+    coverDiag.url = out[0].url.slice(0, 80);
+  }
+  originalCoverCache.set(ref, out);
+  return out;
 }
 
 // ---------- 播放：内部队列下标 → 官方播放接口 ----------
-// 关键点：folium.internals 里拿到的 playQueue 是宿主内部歌曲对象，通常**没有**
-// `ref` 字段；而 folium.playback.playSong 要求传入带 `ref` 的公开歌曲 DTO。
-// 直接把内部对象传给 playSong 会抛 "song-ref-required"，且 playSong 是 async，
-// 外层 try/catch 抓不到 → 表现为"点击歌曲没反应"。
-// 因此优先用官方的 playQueueItem(队列下标) 播放；没有该接口时退到 getQueue 的 DTO。
+// 队列与播放统一使用公开 DTO：优先调用 playQueueItem(队列下标)，
+// 没有该接口时用 getQueue 返回的、带 ref 的歌曲 DTO 调用 playSong。
 // 读取公开队列 DTO（带 ref，供 playSong / enqueue 兜底用）。
 // 真实 getQueue 单次 limit 上限 500，这里分页读全，避免大播放列表被截断。
 function readPublicDtos(folium) {
   try {
     if (!folium.playback || typeof folium.playback.getQueue !== 'function') return null;
     const PAGE = 500;
+    // 少数版本把歌曲放在 item.song 上，把 ref / index 挂在 item 外层。
+    // 这里只在需要时做浅拷贝合并，绝不修改宿主对象。
+    const norm = (x) => {
+      if (!x || typeof x !== 'object') return null;
+      const inner = x.song && typeof x.song === 'object' ? x.song : x;
+      if (inner === x) return x;
+      const extra = {};
+      for (const k of ['ref', 'id', 'entityId', 'songId', 'index']) {
+        if (x[k] != null && inner[k] == null) extra[k] = x[k];
+      }
+      return Object.keys(extra).length ? Object.assign({}, inner, extra) : inner;
+    };
     const first = folium.playback.getQueue({ offset: 0, limit: PAGE });
     if (!first) return null;
-    const all = (first.items || []).map(x => (x && x.song) || x).filter(Boolean);
-    const total = Number.isFinite(first.length) ? first.length : all.length;
+    const all = (first.items || []).map(norm).filter(Boolean);
+    // 总数在不同版本上分别叫 length / total / count；取不小于本页条数的那个。
+    const rawTotal = [first.total, first.count, first.length]
+      .map(Number).find(n => Number.isFinite(n) && n >= all.length);
+    const total = Number.isFinite(rawTotal) ? rawTotal : all.length;
     let offset = all.length;
     while (offset < total) {
       const page = folium.playback.getQueue({ offset, limit: PAGE });
       const its = (page && page.items) || [];
       if (!its.length) break;
-      for (const x of its) { const d = (x && x.song) || x; if (d) all.push(d); }
+      for (const x of its) { const d = norm(x); if (d) all.push(d); }
       offset += its.length;
     }
     return all;
   } catch (_) { return null; }
+}
+
+// 歌曲身份归一：个别版本每次刷新队列都会重新生成 ref，所以定位一首歌不能只比 ref，
+// 要逐级退化到 id → 标题+艺人+专辑。只读，不改任何宿主对象。
+const normText = v => textOf(v).replace(/\s+/g, ' ').trim().toLowerCase();
+
+function songSig(s) {
+  if (!s || typeof s !== 'object') return '';
+  const sig = [
+    normText(s.title != null ? s.title : s.name),
+    normText(s.artist != null ? s.artist : s.artists),
+    normText(typeof s.album === 'string' ? s.album : (s.album && (s.album.name || s.album.title))),
+  ].join('\u0001');
+  return sig.replace(/\u0001/g, '') ? sig : '';
+}
+
+// 在给定队列里定位 entry（{s, qi}）对应的下标；找不到返回 -1。
+function locateSong(q, entry) {
+  const target = entry && entry.s;
+  if (!target || !Array.isArray(q) || !q.length) return -1;
+  if (target.ref) {
+    const i = q.findIndex(x => x && x.ref === target.ref);
+    if (i >= 0) return i;
+  }
+  const ids = [target.id, target.entityId, target.songId].filter(Boolean);
+  if (ids.length) {
+    const i = q.findIndex(x => x && ids.includes(x.id || x.entityId || x.songId));
+    if (i >= 0) return i;
+  }
+  const sig = songSig(target);
+  if (sig) {
+    const hits = [];
+    for (let i = 0; i < q.length; i++) if (songSig(q[i]) === sig) hits.push(i);
+    if (hits.length) {
+      const want = Number(entry.qi);
+      if (Number.isFinite(want) && hits.includes(want)) return want;   // 同名多份：优先原位
+      if (Number.isFinite(want)) {
+        return hits.reduce((b, i) => (Math.abs(i - want) < Math.abs(b - want) ? i : b), hits[0]);
+      }
+      return hits[0];
+    }
+  }
+  return -1;
+}
+
+// 点击播放时的定位：队列读不到就等一拍重读；仍读不到才退回打开页面时记录的下标。
+// 返回 { qi, how }，how 用于把「真没了」和「宿主暂时没响应」区分开。
+async function locateForPlay(folium, entry) {
+  let q = readQueue(folium);
+  let qi = locateSong(q, entry);
+  if (qi >= 0) return { qi, how: 'match' };
+  if (!q.length) {
+    await new Promise(r => setTimeout(r, 220));
+    q = readQueue(folium);
+    qi = locateSong(q, entry);
+    if (qi >= 0) return { qi, how: 'match-retry' };
+  }
+  const want = Number(entry && entry.qi);
+  if (!q.length && Number.isFinite(want) && want >= 0) return { qi: want, how: 'index-fallback' };
+  return { qi: -1, how: q.length ? 'not-in-queue' : 'queue-unreadable', queueLen: q.length };
 }
 
 async function playQueueIndex(folium, qi, song) {
@@ -145,23 +556,15 @@ function enqueueQueueIndexes(folium, indexes, songs) {
 
 let activeSession = null;
 
-// 跨 mount 保留墙的状态：宿主切页会重新 mount，而进专辑会把队列替换成单专辑。
-// 墙的专辑列表用快照，避免返回时只剩一张；位置也记住，供「从专辑返回」还原。
+// 跨 mount 保留墙的状态：宿主切页会重新 mount，返回时还原离开前的位置。
+// 墙的专辑列表始终以当前播放列表为准（无快照），空队列就显示空状态。
 const wallState = {
-  albums: null,       // 墙的专辑快照（首次 / 队列变多时更新）
   position: null,     // 上次停留的连续位置
   fromAlbum: false,   // 下一次 mount 是否刚从专辑详情页返回
   returnedAt: 0,
   lastRandom: -1,
 };
 const modIdx = (v, n) => ((v % n) + n) % n;
-function albumsForWall(folium) {
-  // 墙完全以当前播放列表为准：有歌就按专辑分组显示，没歌就显示空状态。
-  // 不再用历史快照补专辑——用户明确要求「没有播放列表时不用显示专辑」。
-  const now = readAlbums(folium);
-  wallState.albums = now;
-  return now;
-}
 
 export default function activate(folium) {
   folium.registries.homeTabs.register({
@@ -177,7 +580,11 @@ export default function activate(folium) {
         try { (activeSession.dispose || activeSession.abort || (() => {}))(); } catch (_) {}
         activeSession = null;
       }
-      document.querySelectorAll('[data-album-wall-root="1"]').forEach(n => n.remove());
+      // 只清理宿主交给我们的容器内的旧节点，不再全局扫 document——
+      // 既符合 homeTabs 的容器边界，也能覆盖容器在 ShadowRoot 内的情况。
+      try {
+        container.querySelectorAll('[data-album-wall-root="1"]').forEach(n => n.remove());
+      } catch (_) {}
 
       const session = { cancelled: false, dispose: null, abort: null };
       activeSession = session;
@@ -189,16 +596,17 @@ export default function activate(folium) {
         (e) => {
           const msg = String((e && e.stack) || (e && e.message) || e);
           folium.log.error('3D 专辑墙挂载失败', msg);
-          const ownRoot = document.querySelector('[data-album-wall-root="1"]');
-          const ownLoad = ownRoot && ownRoot.querySelector('.aw-load');
+          // 查找和挂载都限定在容器内：不碰 document.body，不遮挡宿主组件。
+          let ownLoad = null;
+          try { ownLoad = container.querySelector('[data-album-wall-root="1"] .aw-load'); } catch (_) {}
           if (ownLoad) {
             ownLoad.textContent = `3D 专辑墙挂载失败\n${msg}`;
           } else if (!session.cancelled) {
             const fatal = document.createElement('div');
             fatal.setAttribute('data-album-wall-root', '1');
-            fatal.style.cssText = 'position:fixed;left:24px;right:24px;top:120px;z-index:2147483000;padding:18px;background:#181014;color:#ffd7df;border:1px solid #7d3344;white-space:pre-wrap;font:13px/1.7 sans-serif';
+            fatal.style.cssText = 'position:absolute;inset:0;z-index:40;padding:18px;min-height:240px;box-sizing:border-box;background:var(--bg-color,#181014);color:#ffd7df;border:1px solid #7d3344;white-space:pre-wrap;font:13px/1.7 sans-serif';
             fatal.textContent = `3D 专辑墙挂载失败\n${msg}`;
-            document.body.appendChild(fatal);
+            try { container.appendChild(fatal); } catch (_) { folium.log.error('无法在容器内显示错误提示'); }
             session.abort = () => fatal.remove();
           }
         }
@@ -285,8 +693,22 @@ async function mountWall(folium, container, session) {
       background:color-mix(in srgb, var(--text-primary,#f7f4ee) 7%, transparent);
       color:inherit;font-size:12px;padding:8px 14px;border-radius:999px;cursor:pointer;letter-spacing:.5px;}
     .aw-btn:hover{background:color-mix(in srgb, var(--text-primary,#f7f4ee) 16%, transparent);}
-    .aw-page-back{margin-top:auto;padding-top:14px;font-size:11px;opacity:.46;letter-spacing:1px;cursor:pointer;}
-    .aw-page-back:hover{opacity:.85;}
+    /* 返回入口：低调贴在详情页左上角、标题上方的空白里，无底色无边框，和背景融为一体；
+       绝对定位 + 只占 26px 高，不参与文档流，因此完全不改变专辑标题的位置 */
+    .aw-page-back{position:absolute;left:22px;top:3px;z-index:30;
+      display:inline-flex;align-items:center;gap:7px;
+      margin:0;padding:6px 9px;border:0;border-radius:6px;background:transparent;
+      appearance:none;cursor:pointer;color:inherit;
+      font-family:inherit;font-size:11.5px;font-weight:500;letter-spacing:.8px;line-height:1.2;
+      opacity:.42;transition:opacity .18s ease,background .18s ease;}
+    .aw-page-back:hover{opacity:.95;background:color-mix(in srgb, var(--text-primary,#f7f4ee) 7%, transparent);}
+    .aw-page-back:active{opacity:1;}
+    .aw-page-back:focus-visible{outline:1px solid color-mix(in srgb, var(--text-primary,#f7f4ee) 45%, transparent);outline-offset:2px;}
+    .aw-back-icon{display:flex;flex:none;transition:transform .18s ease;}
+    .aw-page-back:hover .aw-back-icon{transform:translateX(-2px);}
+    .aw-back-icon svg{width:12px;height:12px;display:block;}
+    .aw-back-key{font-size:9.5px;font-weight:500;opacity:.6;letter-spacing:1px;}
+    .aw-page.narrow .aw-back-key{display:none;}
     .aw-page-tracks{flex:1;min-height:0;overflow-y:auto;padding-right:6px;margin-top:14px;}
     .aw-track{display:flex;align-items:center;gap:13px;padding:16px 14px;border-radius:9px;cursor:pointer;
       font-size:17px;line-height:1.5;margin:2px 0;}
@@ -305,16 +727,15 @@ async function mountWall(folium, container, session) {
     /* 右侧舞台不再画任何方框/底板：封面与黑胶直接浮在页面上 */
     .aw-page-stage{position:relative;flex:1;min-width:0;min-height:0;
       display:flex;align-items:center;justify-content:center;}
-    .aw-stage-bg,.aw-stage-veil{display:none;}
     /* 封面与黑胶放在同一个居中组合里：任何窗口宽度下遮掩比例都固定 */
-    .aw-combo{position:relative;flex:none;width:min(100%,1080px);height:min(100%,680px);}
+    .aw-combo{position:relative;flex:none;width:min(100%,1080px);height:min(100%,680px);transform:scale(1.18);}
     /* 后面的实体专辑封面 */
-    .aw-stage-cover{position:absolute;left:0;top:50%;width:58%;aspect-ratio:1/1;
+    .aw-stage-cover{position:absolute;left:7%;top:50%;width:49%;aspect-ratio:1/1;
       transform:translateY(-50%) rotate(-4deg);object-fit:cover;
       border:7px solid color-mix(in srgb, var(--text-primary,#f7f4ee) 88%, var(--bg-color,#070707));
       border-radius:3px;z-index:2;box-shadow:0 26px 62px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.4);}
     /* 前面的半透明磨砂黑胶：颜色取封面主色（提高不透明度，让颜色明确可辨） */
-    .aw-vinyl{position:absolute;left:44%;top:50%;width:60%;aspect-ratio:1/1;
+    .aw-vinyl{position:absolute;left:47%;top:50%;width:46%;aspect-ratio:1/1;
       border-radius:50%;z-index:3;will-change:transform;
       animation:aw-spin 26s linear infinite;
       background:radial-gradient(circle at 50% 50%,
@@ -349,23 +770,10 @@ async function mountWall(folium, container, session) {
     .aw-vinyl-spindle{position:absolute;left:50%;top:50%;width:10px;height:10px;border-radius:50%;
       transform:translate(-50%,-50%);z-index:5;background:var(--bg-color,#070707);
       box-shadow:0 0 0 2px color-mix(in srgb, var(--text-primary,#f7f4ee) 52%, transparent),0 1px 4px rgba(0,0,0,.6);}
-    /* 唱臂：点一下抬起/落下；落下时唱片转动，抬起时暂停 */
-    .aw-tonearm{position:absolute;right:1%;top:4%;width:150px;height:300px;z-index:6;cursor:pointer;}
-    .aw-arm-pivot{position:absolute;right:10px;top:10px;width:56px;height:56px;border-radius:50%;
-      background:radial-gradient(circle at 34% 28%,#59606a,#1a1d21 72%);
-      box-shadow:0 8px 20px rgba(0,0,0,.5),inset 0 1px 2px rgba(255,255,255,.4);}
-    .aw-arm-pivot::after{content:'';position:absolute;left:50%;top:50%;width:18px;height:18px;
-      transform:translate(-50%,-50%);border-radius:50%;background:#0e1012;box-shadow:inset 0 1px 3px rgba(0,0,0,.8);}
-    .aw-arm-swing{position:absolute;left:112px;top:38px;width:0;height:0;transform-origin:0 0;
-      transform:rotate(8deg);transition:transform .6s cubic-bezier(.22,.75,.25,1);}
-    .aw-page.arm-up .aw-arm-swing{transform:rotate(-18deg);}
+    /* 3D 唱臂：独立透明画布，叠加在黑胶之上；落下时唱片转，抬起时暂停 */
+    .aw-arm-canvas{position:absolute;left:0;top:0;width:400px;height:760px;z-index:7;
+      cursor:pointer;transform-origin:200px 252px;}
     .aw-page.arm-up .aw-vinyl{animation-play-state:paused;}
-    .aw-arm{position:absolute;left:-3.5px;top:0;width:7px;height:180px;border-radius:5px;
-      background:linear-gradient(90deg,#777e86,#eef1f3 46%,#798087);
-      box-shadow:0 3px 10px rgba(0,0,0,.5);}
-    .aw-head{position:absolute;left:-19px;top:176px;width:38px;height:16px;border-radius:3px;
-      background:linear-gradient(#33373c,#0c0e10);
-      box-shadow:0 5px 12px rgba(0,0,0,.55);}
     @media (max-width:900px){
       .aw-page-inner{flex-direction:column;padding:20px;gap:16px;}
       .aw-page-list{width:100%;max-height:38%;padding-right:0;padding-bottom:12px;
@@ -385,13 +793,9 @@ async function mountWall(folium, container, session) {
     <div class="aw-hint">拖拽 · 滚轮 · ← → 切换　点击专辑翻出正面</div>
     <div class="aw-load" id="aw-load">载入 3D 引擎…</div>
   `;
-  // 挂进宿主页签容器（可能是 ShadowRoot）：用原生控制栏/进度条/小组件，
-  // 不再自己造一个盖在 body 顶层的假播放栏。
-  const styleHost = (() => {
-    try { const r = container && typeof container.getRootNode === 'function' ? container.getRootNode() : null; if (r && r !== document) return r; } catch (_) {}
-    return document.head;
-  })();
-  styleHost.appendChild(style);
+  // 所有节点（包括 style）都只挂进宿主交给我们的 container：
+  // 不写 document.head / document.body，也不向 ShadowRoot 注入全局样式。
+  root.prepend(style);
   container.appendChild(root);
   const countEl = root.querySelector('#aw-count');
   const capEl = root.querySelector('#aw-cap');
@@ -424,8 +828,10 @@ async function mountWall(folium, container, session) {
   }
   if (disposed) return baseDispose;
 
-  // ---------- 几何参数（与 demo 最后一版一致）----------
-  const W = 2.00, H = 2.00, T = 0.10, GAP = 0.015;
+  // ---------- 几何参数 ----------
+  // W/H：实体专辑盒的宽高；T：书脊厚度；间距由 halfExt() 按 W 自动计算，放大不会重叠。
+  // 相对原始 2.00 放大约 30%，相机距离保持不变，所以盒子在页面上看起来更大。
+  const W = 2.60, H = 2.60, T = 0.10, GAP = 0.015;
   const ARC_R = 24;
   const SIDE_BASE = Math.PI / 2;
   const FACE_TILT = 0.30;
@@ -473,7 +879,7 @@ async function mountWall(folium, container, session) {
   const tintLight = new THREE.PointLight(0x88aa99, 1.7, 30);
   tintLight.position.set(0, 1.6, 5); scene.add(tintLight);
 
-  const albums = albumsForWall(folium);
+  const albums = readAlbums(folium);
   const N = albums.length;   // 0 表示播放列表为空，后面会显示空状态，不建任何盒子
   const boxGeo = new THREE.BoxGeometry(W, H, T);
   const items = new Array(N);
@@ -548,10 +954,29 @@ async function mountWall(folium, container, session) {
 
   // ---------- 封面按需加载（只加载视野附近的，最多 4 路并发）----------
   const MAX_PARALLEL = 4;
-  let loading = 0, okCount = 0, failCount = 0, lastPump = 0;
+  let loading = 0, okCount = 0, failCount = 0, origCount = 0, genCount = 0, lastPump = 0;
+
+  // 本地封面走宿主自定义协议 folia-cover://，直接塞给 <img> 会把画布当跨源图污染，
+  // 后面取主色 / 建纹理都会失败。这里先 fetch 成 blob，再用同源 blob: URL 解码。
+  // https 封面同理：不带 CORS 头的图虽然 <img> 能显示，但贴图会被安全策略拒绝，
+  // 所以也走 fetch→blob，拿不到就换下一个候选地址。
+  function coverBlobUrl(url, timeoutMs) {
+    if (typeof fetch !== 'function') return Promise.resolve('');
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = setTimeout(() => { try { ctrl && ctrl.abort(); } catch (_) {} }, timeoutMs || 8000);
+    return fetch(url, { mode: 'cors', credentials: 'omit', signal: ctrl ? ctrl.signal : undefined })
+      .then((res) => { if (!res || !res.ok) throw new Error('cover-http-' + (res ? res.status : 'x')); return res.blob(); })
+      .then((blob) => (blob && blob.size > 0 ? URL.createObjectURL(blob) : ''))
+      .catch((err) => {
+        const msg = String((err && (err.message || err.name)) || 'fail').slice(0, 40);
+        if (!coverDiag.blobError) coverDiag.blobError = msg;
+        return '';
+      })
+      .finally(() => clearTimeout(timer));
+  }
 
   function fetchCover(url) {
-    return new Promise((resolve) => {
+    const loadSrc = (src) => new Promise((resolve) => {
       let done = false;
       const img = new Image();
       const finish = (ok) => {
@@ -560,10 +985,21 @@ async function mountWall(folium, container, session) {
         resolve(ok ? img : null);
       };
       const timer = setTimeout(() => finish(false), 8000);
-      img.crossOrigin = 'anonymous';
       img.onload = () => finish(img.naturalWidth > 2);
       img.onerror = () => finish(false);
-      img.src = url;
+      img.src = src;
+    });
+
+    if (!url) return Promise.resolve(null);
+    if (/^(data:|blob:)/i.test(url)) return loadSrc(url);
+    // http(s) 与自定义协议都先转 blob：这样贴图和取主色都不会被跨源污染。
+    return coverBlobUrl(url).then((blobUrl) => {
+      if (blobUrl) return loadSrc(blobUrl);
+      const direct = loadSrc(url);
+      return direct.then((img) => {
+        if (!img && !coverDiag.imgError) coverDiag.imgError = url.replace(/^([a-z][a-z0-9+.-]*:).*$/i, '$1…');
+        return img;
+      });
     });
   }
 
@@ -584,6 +1020,15 @@ async function mountWall(folium, container, session) {
     it.dom = dom;
     it.cover = tex;
     it.img = img;
+    // 若详情页已在展示这张专辑，原封面后到时同步更新大图和背景。
+    try {
+      if (pageAlbumIdx === i && stageCover) {
+        stageCover.src = img.src;
+        page.style.setProperty('--vr', dom.r);
+        page.style.setProperty('--vg', dom.g);
+        page.style.setProperty('--vb', dom.b);
+      }
+    } catch (_) {}
     for (const m of old) { if (m && m !== EDGE_MAT && m.dispose) { try { m.dispose(); } catch (_) {} } }
   }
 
@@ -607,17 +1052,47 @@ async function mountWall(folium, container, session) {
     if (!it) return;
     ensureSpine(i);
     if (it.cover || it.tried) return;
-    const url = albums[i] && albums[i].cover;
-    if (!url) { it.tried = true; return; }
+    const album = albums[i];
+    const fallback = album && (album.fallbackCover || album.cover);
+    if (!album || !fallback) { it.tried = true; return; }
     it.tried = true;
     loading++;
     refreshSub();
-    fetchCover(url).then((img) => {
+    (async () => {
+      // 候选按可靠性排列：只读桥接（本地 localCoverAssetId）→ 公开 omni → getAlbum。
+      // 逐个试：能解码成功、且取色不报错的才算数；全部失败才回退本地生成封面。
+      const candidates = await resolveCoverCandidates(folium, album);
+      let applied = false;
+      for (const c of candidates) {
+        const img = await fetchCover(c.url);
+        if (!img) continue;
+        try {
+          applyCover(i, img);
+          applied = true;
+          album.cover = c.url;
+          break;
+        } catch (_) {
+          // 跨源污染等原因取不了主色：换下一个候选，别把这张专辑直接判死。
+          if (!coverDiag.textureError) coverDiag.textureError = String((_.message || _.name) || 'apply-failed').slice(0, 40);
+        }
+      }
+      if (!applied) {
+        const img = await fetchCover(fallback);
+        loading--;
+        if (disposed) return;
+        if (!img) { failCount++; refreshSub(); return; }
+        try { applyCover(i, img); okCount++; genCount++; } catch (_) { failCount++; }
+        refreshSub();
+        return;
+      }
       loading--;
       if (disposed) return;
-      if (!img) { failCount++; refreshSub(); return; }
-      try { applyCover(i, img); okCount++; } catch (_) { failCount++; }
+      okCount++;
+      origCount++;
       refreshSub();
+    })().catch(() => {
+      loading--;
+      if (!disposed) { failCount++; refreshSub(); }
     });
   }
 
@@ -625,7 +1100,19 @@ async function mountWall(folium, container, session) {
     const sub = root.querySelector('.aw-sub');
     if (!sub) return;
     if (loading > 0) sub.textContent = `${MOD_VERSION} · 播放队列里的专辑 · ${N} 张 · 封面载入中 ${okCount}`;
-    else if (failCount > 0 && okCount === 0) sub.textContent = `${MOD_VERSION} · 播放队列里的专辑 · ${N} 张 · 封面被应用拦截，显示为色块`;
+    else if (genCount > 0 && origCount === 0) {
+      // 一张原封面都没成功（画面上全是本地生成封面）：把每一环的状态写进副标题，
+      // 这样下一次复现就能直接看出卡在桥接、字段还是加载。
+      sub.textContent = `${MOD_VERSION} · ${N} 张 · 原封面 0/${N} · ${coverDiagText()}`;
+      if (!coverDiag.logged) {
+        coverDiag.logged = true;
+        try { console.info('[album-wall] cover diag', JSON.stringify(coverDiag)); } catch (_) {}
+      }
+    }
+    else if (genCount > 0) {
+      // 部分回退到生成封面：只报数量，不刷诊断细节。
+      sub.textContent = `${MOD_VERSION} · 播放队列里的专辑 · ${N} 张 · 原封面 ${origCount}/${okCount}，${genCount} 张用生成封面`;
+    }
     else sub.textContent = `${MOD_VERSION} · 播放队列里的专辑 · ${N} 张${N === 0 ? ' · 播放列表为空' : ''}`;
   }
   refreshSub();
@@ -690,24 +1177,28 @@ async function mountWall(folium, container, session) {
           <button class="aw-btn" data-act="playall">▶ 播放全部</button>
           <button class="aw-btn" data-act="enqueue">＋ 加入队列</button>
         </div>
-        <div class="aw-page-back">← 返回专辑墙（Esc）</div>
       </section>
       <section class="aw-page-stage">
-        <img class="aw-stage-bg" alt="">
-        <div class="aw-stage-veil"></div>
         <div class="aw-combo">
           <img class="aw-stage-cover" alt="">
           <div class="aw-vinyl">
             <div class="aw-vinyl-label"><div class="aw-label-text"><span class="aw-label-title"></span><span class="aw-label-artist"></span></div></div>
             <div class="aw-vinyl-spindle"></div>
           </div>
-          <div class="aw-tonearm"><i class="aw-arm-pivot"></i><div class="aw-arm-swing"><i class="aw-arm"></i><i class="aw-head"></i></div></div>
+          <canvas class="aw-arm-canvas" aria-label="唱臂：点击抬起或落下"></canvas>
         </div>
       </section>
     </div>
+    <button class="aw-page-back" type="button" aria-label="返回专辑墙">
+      <span class="aw-back-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 5 7.5 12l7 7"/></svg>
+      </span>
+      <span class="aw-back-text">返回专辑墙</span>
+      <span class="aw-back-key">Esc</span>
+    </button>
   `;
   root.appendChild(page);
-  const stageBg = page.querySelector('.aw-stage-bg');
   const stageCover = page.querySelector('.aw-stage-cover');
   const labelTitle = page.querySelector('.aw-label-title');
   const labelArtist = page.querySelector('.aw-label-artist');
@@ -715,10 +1206,107 @@ async function mountWall(folium, container, session) {
   const pageArtist = page.querySelector('.aw-page-artist');
   const pageTracks = page.querySelector('.aw-page-tracks');
   const pageStatus = page.querySelector('.aw-page-status');
-  const tonearm = page.querySelector('.aw-tonearm');
+  const tonearm = page.querySelector('.aw-arm-canvas');
+  const combo = page.querySelector('.aw-combo');
+  // 容器很窄时收起 Esc 键帽，避免返回入口变长
+  function syncPageChrome() {
+    const w = root.clientWidth || 0;
+    page.classList.toggle('narrow', w > 0 && w < 480);
+  }
+
   let pageAlbumIdx = -1;
   let tracksForHighlight = [];   // 当前详情页曲目（供原生切歌时同步高亮）
   let armDown = true;
+
+  // ---------- 3D 唱臂（独立透明 WebGL 画布，叠加在黑胶之上）----------
+  // 用第二只 renderer + 正交相机单独渲染唱臂，画布透明，不遮黑胶；与专辑墙主场景互不影响。
+  const ARM_DOWN = -0.04, ARM_UP = 0.18;
+  let armRenderer = null, armScene = null, armCamera = null, armGroup = null;
+  let armCur = ARM_DOWN, armTarget = ARM_DOWN;
+  const armRes = [];   // 需手动释放的 geometry / material / texture
+  try {
+    armRenderer = new THREE.WebGLRenderer({ canvas: tonearm, antialias: true, alpha: true });
+    armRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    armRenderer.setClearColor(0x000000, 0);
+    armRenderer.outputColorSpace = THREE.SRGBColorSpace;
+    armRenderer.toneMapping = THREE.ACESFilmicToneMapping;
+    armRenderer.toneMappingExposure = 1.05;
+    armScene = new THREE.Scene();
+    // 棚拍环境：程序化渐变 + 三条高光，让银杆出真实长条反光
+    const ec = document.createElement('canvas'); ec.width = 1024; ec.height = 512;
+    const ex = ec.getContext('2d');
+    const g = ex.createLinearGradient(0, 0, 0, 512);
+    g.addColorStop(0, '#6e747d'); g.addColorStop(.5, '#3a3f47'); g.addColorStop(1, '#181b20');
+    ex.fillStyle = g; ex.fillRect(0, 0, 1024, 512);
+    for (const [bx, bw] of [[170, 90], [500, 55], [820, 80]]) {
+      const lg = ex.createLinearGradient(bx - bw, 0, bx + bw, 0);
+      lg.addColorStop(0, 'rgba(255,255,255,0)');
+      lg.addColorStop(.5, 'rgba(255,255,255,.92)');
+      lg.addColorStop(1, 'rgba(255,255,255,0)');
+      ex.fillStyle = lg; ex.fillRect(bx - bw, 0, bw * 2, 512);
+    }
+    const envTex = new THREE.CanvasTexture(ec);
+    envTex.mapping = THREE.EquirectangularReflectionMapping;
+    envTex.colorSpace = THREE.SRGBColorSpace;
+    const pmrem = new THREE.PMREMGenerator(armRenderer);
+    armScene.environment = pmrem.fromEquirectangular(envTex).texture;
+    pmrem.dispose();
+    armScene.add(new THREE.AmbientLight(0xffffff, .6));
+    const key = new THREE.DirectionalLight(0xffffff, 2.0); key.position.set(-3, 6, 8); armScene.add(key);
+    const fill = new THREE.DirectionalLight(0xffffff, .9); fill.position.set(4, -2, 5); armScene.add(fill);
+    const silver = new THREE.MeshPhysicalMaterial({ color: 0xf0f2f4, metalness: 1, roughness: .16, clearcoat: .4, clearcoatRoughness: .2, envMapIntensity: 1.9 });
+    const black = new THREE.MeshStandardMaterial({ color: 0x141518, roughness: .78, metalness: .08 });
+    const blackSoft = new THREE.MeshStandardMaterial({ color: 0x1b1d21, roughness: .62, metalness: .12 });
+    armRes.push(silver, black, blackSoft);
+    const ORTHO_H = 9.2;
+    armCamera = new THREE.OrthographicCamera(-ORTHO_H * 400 / 760 / 2, ORTHO_H * 400 / 760 / 2, ORTHO_H / 2, -ORTHO_H / 2, .1, 100);
+    armCamera.position.set(0, 0, 10); armCamera.lookAt(0, 0, 0); armCamera.updateProjectionMatrix();
+    armGroup = new THREE.Group(); armGroup.position.set(0, 1.55, 0); armScene.add(armGroup);
+    const addArm = (geo, mat, x, y, z, rz) => {
+      const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z || 0);
+      if (rz) m.rotation.z = rz; armGroup.add(m); armRes.push(geo); return m;
+    };
+    // 阶梯黑色转轴座（纤细化，位置不变）
+    addArm(new THREE.BoxGeometry(.60, .36, .35), black, .05, -.02);
+    addArm(new THREE.BoxGeometry(.34, .22, .29), blackSoft, -.19, .27, .02);
+    addArm(new THREE.BoxGeometry(.19, .09, .19), black, -.19, .47, .02);
+    // 顶端短套管 + 银色细杆 + 末端短套管（半径收细，沿杆方向位置不变以锁定落点）
+    addArm(new THREE.CylinderGeometry(.085, .085, .30, 24), black, .16, -.38);
+    addArm(new THREE.CylinderGeometry(.095, .095, 4.30, 28), silver, .16, -2.72);
+    addArm(new THREE.CylinderGeometry(.078, .078, .26, 24), black, .16, -4.99);
+    // 规整梯形唱头（缩小到 0.8 倍、下端平齐位置不变），左倾 -0.13；无外露长针
+    const hs = new THREE.Shape();
+    hs.moveTo(-.08, .272); hs.lineTo(.112, .272); hs.lineTo(.16, -.272); hs.lineTo(-.16, -.272); hs.closePath();
+    const hg = new THREE.ExtrudeGeometry(hs, { depth: .24, bevelEnabled: true, bevelThickness: .02, bevelSize: .02, bevelSegments: 2 });
+    hg.translate(0, 0, -.12);
+    addArm(hg, black, .16, -5.408, 0, -.13);
+    addArm(new THREE.BoxGeometry(.21, .145, .22), blackSoft, .16, -5.14, 0, -.13);
+    armRenderer.setSize(400, 760, false);
+    armGroup.rotation.z = armCur;
+    cleanup.fns.push(() => {
+      for (const r of armRes) { try { r.dispose(); } catch (_) {} }
+      try { if (armScene && armScene.environment) armScene.environment.dispose(); } catch (_) {}
+      try { armRenderer.dispose(); } catch (_) {}
+    });
+  } catch (e) {
+    // 唱臂建模失败不应拖垮整个插件：退化成无唱臂，其余功能照常
+    folium.log.error('3D 唱臂初始化失败', String((e && e.message) || e));
+    tonearm.style.display = 'none';
+    armRenderer = null;
+  }
+
+  // 把唱臂画布按黑胶尺寸定位（正交画布内 转轴→唱头底端 向量 (13,469)）
+  function fitArm() {
+    if (!armRenderer || page.style.display !== 'flex') return;
+    const w = combo.clientWidth || 1, h = combo.clientHeight || 1;
+    const R = w * 0.23, cx = w * 0.70, cy = h * 0.50;
+    const tpX = cx + R * 0.94, tpY = cy - R * 0.95;   // 转轴座：黑胶右上偏上
+    const tnX = cx + R * 0.68, tnY = cy + R * 0.70;   // 唱头底端：右下外圈
+    const armVX = 213 - 200, armVY = 721 - 252;
+    const s = Math.hypot(tnX - tpX, tnY - tpY) / Math.hypot(armVX, armVY);
+    const rot = Math.atan2(tnY - tpY, tnX - tpX) - Math.atan2(armVY, armVX);
+    tonearm.style.transform = `translate(${tpX - 200}px,${tpY - 252}px) rotate(${rot}rad) scale(${s})`;
+  }
 
   function setStatus(msg, isErr) {
     pageStatus.textContent = msg || '';
@@ -728,7 +1316,7 @@ async function mountWall(folium, container, session) {
   function closeAlbumPage() {
     pageAlbumIdx = -1;
     tracksForHighlight = [];
-    chain = null; chainLastKey = ''; chainLastState = ''; chainCooldown = 0;
+    chain = null; chainLastKey = ''; chainLastState = ''; chainCooldown = 0; preEnqueuedFor = '';
     page.style.display = 'none';
     // 标记「刚从专辑返回」：下一次 mount 还原离开前的位置（超时则按普通进入随机）
     wallState.fromAlbum = true;
@@ -741,6 +1329,7 @@ async function mountWall(folium, container, session) {
   // 播放 → 压杆落下、唱片旋转；暂停 / 停止 → 压杆抬起、唱片停转。
   function setArm(down, note) {
     armDown = down;
+    armTarget = down ? ARM_DOWN : ARM_UP;
     page.classList.toggle('arm-up', !down);
     if (note) setStatus(down ? '正在播放 · 唱臂已落下，唱片旋转中' : '已暂停 · 唱臂已抬起，唱片暂停');
   }
@@ -755,9 +1344,22 @@ async function mountWall(folium, container, session) {
   function syncArmToPlayback() {
     if (disposed || pageAlbumIdx < 0) return;
     const state = readPlayState();
-    if (!state || state === lastPlayState) return;
+    if (!state) return;
+    // 暂停时同步记录链状态：之后用户主动切到别的专辑，不应被误判为「本专辑播完」。
+    chainLastState = state;
+    if (state === lastPlayState) return;
     lastPlayState = state;
     setArm(state === 'playing' || state === 'buffering', true);
+  }
+
+  // 只从公开 getState() 读取当前歌曲，不再访问宿主私有 store。
+  function readCurrentSong() {
+    try {
+      const st = folium.playback && typeof folium.playback.getState === 'function'
+        ? folium.playback.getState() : null;
+      return (st && (st.song || st.currentSong)) || null;
+    } catch (_) {}
+    return null;
   }
 
   tonearm.title = '点击抬起 / 落下唱臂（同步播放 / 暂停）';
@@ -765,12 +1367,47 @@ async function mountWall(folium, container, session) {
     e.stopPropagation();
     const before = readPlayState();
     const wantDown = !armDown;
-    setArm(wantDown, true);
-    lastPlayState = wantDown ? 'playing' : 'paused';
     const pb = folium.playback;
     try {
-      if (wantDown) { if (pb && typeof pb.play === 'function') await pb.play(); }
-      else { if (pb && typeof pb.pause === 'function') await pb.pause(); }
+      if (wantDown) {
+        // 落下唱臂：如果刚暂停的歌正是当前专辑里的歌 → 从暂停处续播；
+        // 否则（别的歌 / 没有歌）→ 播放当前专辑第一首并建立连播链。
+        const cur = readCurrentSong();
+        const curKey = cur ? ident(cur) : '';
+        // 判定暂停的歌是否属于当前专辑：优先按专辑身份匹配，再按歌曲身份兜底。
+        const curAlbumKey = albumKeyOf(cur);
+        const thisAlbumKey = albums[pageAlbumIdx] && albums[pageAlbumIdx].key;
+        const inThisAlbum = (curAlbumKey && thisAlbumKey && curAlbumKey === thisAlbumKey)
+          || (curKey && tracksForHighlight.some(t => ident(t.s) === curKey));
+        if (inThisAlbum) {
+          if (pb && typeof pb.play === 'function') await pb.play();
+          setArm(true, false);
+          lastPlayState = readPlayState();
+          setStatus('继续播放本专辑曲目');
+        } else {
+          const first = tracksForHighlight[0];
+          if (!first) {
+            setStatus('当前队列里没有这张专辑的歌曲', true);
+            setArm(false, false);
+            return;
+          }
+          await playEntry(first);
+          if (chain) { chain.idx = 0; chainLastKey = ident(first.s); chainLastState = readPlayState(); }
+          else { chain = { tracks: tracksForHighlight.slice(), idx: 0 }; chainLastKey = ident(first.s); chainLastState = readPlayState(); }
+          preEnqueuedFor = '';   // 新的一首，重置「已提前入队」标记
+          setArm(true, false);
+          lastPlayState = readPlayState();
+          setCurTrack(0);
+          const title = textOf(first.s.title || first.s.name) || '未知曲目';
+          setStatus(`正在播放：${title}`);
+          toastMsg(`正在播放：${title}`);
+        }
+      } else {
+        // 抬起唱臂：暂停（保留进度，落下时可续播）
+        if (pb && typeof pb.pause === 'function') await pb.pause();
+        setArm(false, true);
+        lastPlayState = 'paused';
+      }
     } catch (err) {
       // 失败则回到真实播放状态，避免唱臂与实际播放不一致
       lastPlayState = before;
@@ -779,18 +1416,43 @@ async function mountWall(folium, container, session) {
     }
   });
 
-  const ident = s => s
-    ? String(s.ref || s.id || s.entityId || `${s.title || s.name || ''}|${s.artist || ''}`)
-    : '';
-  // 点击时按歌曲身份找当前下标（队列可能变化，不用打开页面时的旧下标）
-  const findQueueIndex = s => readQueue(folium).findIndex(x => ident(x) === ident(s));
+  // 连播链 / 高亮用的歌曲身份：优先用「标题+艺人+专辑」签名，它不受 ref 重新生成影响；
+  // 签名拿不到（缺字段）时才退回 ref / id。只读，不写宿主对象。
+  const ident = s => (s ? (songSig(s) || String(s.ref || s.id || s.entityId || '')) : '');
+  // 只需要下标的同步场景（提前入队等）：用同一套多级身份匹配。
+  const findQueueIndex = s => locateSong(readQueue(folium), { s, qi: NaN });
+
+  // 队列里定位不到时的提示：把「真被移出队列」和「宿主暂时没响应」分开说清楚。
+  function playMissMessage(how, entry, queueLen) {
+    const title = textOf(entry && entry.s && (entry.s.title != null ? entry.s.title : entry.s.name)) || '这首歌';
+    if (how === 'queue-unreadable') {
+      return `读不到播放队列（宿主暂时没响应），稍等一下再点《${title}》`;
+    }
+    return `队列里已没有《${title}》（当前队列 ${queueLen || 0} 首，本专辑 ${tracksForHighlight.length} 首）：`
+      + '它可能刚被宿主移出或替换，返回后再进这张专辑会重新读取队列';
+  }
+
+  // 播放详情页里的某一首：先按队列下标；队列里定位不到时，最后再试「按 ref 直接播」，
+  // 这样即使宿主刚重建过队列（ref 变了、下标变了）也不会变成「放不了」。
+  async function playEntry(entry) {
+    const located = await locateForPlay(folium, entry);
+    if (located.qi >= 0) {
+      await playQueueIndex(folium, located.qi, entry.s);
+      return located.how;
+    }
+    const pb = folium && folium.playback;
+    if (pb && typeof pb.playSong === 'function' && entry.s && typeof entry.s.ref === 'string') {
+      try { await pb.playSong(entry.s); return 'playSong'; } catch (_) {}
+    }
+    throw new Error(playMissMessage(located.how, entry, located.queueLen));
+  }
 
   async function openAlbumPage(i) {
     const a = albums[i];
     const it = items[i];
     if (!a) return;
     pageAlbumIdx = i;
-    chain = null; chainLastKey = ''; chainLastState = ''; chainCooldown = 0;
+    chain = null; chainLastKey = ''; chainLastState = ''; chainCooldown = 0; preEnqueuedFor = '';
     setArm(false, false);   // 进专辑先停转，点歌 / 开始播放后才落臂
     lastPlayState = readPlayState();   // 以打开瞬间为基准，避免替换队列时误判为手动暂停
 
@@ -798,13 +1460,11 @@ async function mountWall(folium, container, session) {
     const src = (it && it.img && it.img.src) || a.cover || '';
     const fallback = placeholderDataURL(i);
     const useFallback = () => {
-      stageCover.onerror = null; stageBg.onerror = null;
-      stageCover.src = fallback; stageBg.src = fallback;
+      stageCover.onerror = null;
+      stageCover.src = fallback;
     };
     stageCover.onerror = useFallback;
-    stageBg.onerror = useFallback;
     stageCover.src = src || fallback;
-    stageBg.src = src || fallback;
 
     // 黑胶与中心圆同取封面占比最大的主色；中心圆上用黑色多行写专辑名与作者
     const dom = (it && it.dom) || domFromHue(hueOf(i), .55, .5);
@@ -819,28 +1479,35 @@ async function mountWall(folium, container, session) {
 
     // 不改播放队列、不改系统设置：只在队列里按身份定位本专辑歌曲，
     // 点击哪首就从哪首开始「专辑内连播」，播完自动下一首、最后一首回首。
-    const queueNow = readQueue(folium);
-    const tracks = a.key
-      ? queueNow.map((s, qi) => ({ s, qi })).filter(e => albumKeyOf(e.s) === a.key)
-      : [];
+    // 队列可能刚被宿主整体替换、或读取瞬时失败，所以小组为空时再等一拍重读一次；
+    // 分组先按专辑 key，退化到「专辑名忽略大小写/空格」比对，避免同名专辑被拆成两半。
+    const wantAlbum = normText(a.title);
+    const buildTracks = (list) => {
+      const hard = a.key ? list.map((s, qi) => ({ s, qi })).filter(e => albumKeyOf(e.s) === a.key) : [];
+      if (hard.length || !wantAlbum) return hard;
+      return list.map((s, qi) => ({ s, qi })).filter(e => normText(albumNameOf(e.s)) === wantAlbum);
+    };
+    let queueNow = readQueue(folium);
+    let tracks = buildTracks(queueNow);
+    if (!tracks.length) {
+      await new Promise(r => setTimeout(r, 260));
+      const again = readQueue(folium);
+      if (again.length) { queueNow = again; tracks = buildTracks(again); }
+    }
     tracksForHighlight = tracks.slice();
-    let curIdent = '';
-    try {
-      const snap = folium.internals && folium.internals.stores.playback.getState();
-      curIdent = ident(snap && snap.currentSong);
-    } catch (_) {}
+    const curIdent = ident(readCurrentSong());
     setStatus(`《${a.title}》共 ${tracks.length} 首 · 点击播放，播完自动下一首`);
 
     if (!tracks.length) {
-      pageTracks.innerHTML = '<div class="aw-empty">当前队列里已经没有这张专辑的歌曲了（队列可能已变化）。<br>重新把专辑加入队列后再试。</div>';
+      pageTracks.innerHTML = `<div class="aw-empty">当前队列里已经没有这张专辑的歌曲了（读取到队列 ${queueNow.length} 首，专辑名「${esc(a.title)}」）。<br>队列可能刚被宿主替换：返回后重新进入这张专辑会重新读取。</div>`;
     } else {
       pageTracks.innerHTML = tracks.map((e, si) => {
         const s = e.s;
         return `
         <div class="aw-track${curIdent && ident(s) === curIdent ? ' cur' : ''}" data-si="${si}">
           <span class="n">${si + 1}</span>
-          <span class="t">${esc(s.title || s.name || '未知曲目')}</span>
-          <span class="a">${esc((s.artist || (Array.isArray(s.artists) ? s.artists.map(x => x && x.name).filter(Boolean).join(', ') : '')) || '')}</span>
+          <span class="t">${esc(textOf(s.title || s.name) || '未知曲目')}</span>
+          <span class="a">${esc(textOf(s.artist || s.artists) || '')}</span>
           <span class="d">${fmtDur(s.durationMs)}</span>
         </div>`;
       }).join('');
@@ -848,17 +1515,16 @@ async function mountWall(folium, container, session) {
         row.addEventListener('click', async () => {
           const entry = tracks[Number(row.dataset.si)];
           if (!entry) return;
-          const title = entry.s.title || entry.s.name || '未知曲目';
+          const title = textOf(entry.s.title || entry.s.name) || '未知曲目';
           setStatus(`正在播放：${title}`);
           try {
             // 队列顺序可能变化，按身份重新定位当前下标；不改动队列本身
-            const qi = findQueueIndex(entry.s);
-            if (qi < 0) throw new Error('队列里已经没有这首歌，请返回后重新打开这张专辑');
-            await playQueueIndex(folium, qi, entry.s);
+            await playEntry(entry);
             // 建立专辑连播链：从这一首开始，播完自动下一首，最后一首回第一首
             chain = { tracks: tracks.slice(), idx: Number(row.dataset.si) };
             chainLastKey = ident(entry.s);
             chainLastState = readPlayState();
+            preEnqueuedFor = '';   // 新的一首，重置「已提前入队」标记
             setArm(true, false);   // 开始播放 → 唱臂落下、唱片旋转
             lastPlayState = readPlayState();
             setCurTrack(Number(row.dataset.si));
@@ -880,13 +1546,12 @@ async function mountWall(folium, container, session) {
       if (!tracks.length) return;
       setStatus(`正在播放《${a.title}》…`);
       try {
-        const qi = findQueueIndex(tracks[0].s);
-        if (qi < 0) throw new Error('队列里已经没有这首歌，请返回后重新打开这张专辑');
-        await playQueueIndex(folium, qi, tracks[0].s);
+        await playEntry(tracks[0]);
         // 建立专辑连播链：从第一首开始，播完自动下一首，最后一首回第一首
         chain = { tracks: tracks.slice(), idx: 0 };
         chainLastKey = ident(tracks[0].s);
         chainLastState = readPlayState();
+        preEnqueuedFor = '';   // 新的一首，重置「已提前入队」标记
         setArm(true, false);   // 开始播放 → 唱臂落下、唱片旋转
         lastPlayState = readPlayState();
         setCurTrack(0);
@@ -910,6 +1575,8 @@ async function mountWall(folium, container, session) {
     setArm(false, false);
     lastPlayState = readPlayState();
     page.style.display = 'flex';
+    syncPageChrome();
+    requestAnimationFrame(fitArm);   // 详情页布局生效后再定位唱臂画布
   }
 
   // ---------- 当前曲目高亮（只同步 UI，不改播放/队列/系统设置）----------
@@ -926,6 +1593,40 @@ async function mountWall(folium, container, session) {
   let chainLastKey = '';     // 上一次记录的当前曲目身份
   let chainLastState = '';   // 上一次记录的播放状态
   let chainCooldown = 0;     // 播完切歌后的短暂静默，避免连跳
+  let preEnqueuedFor = '';   // 已为哪一首提前入队过下一首（避免重复 enqueue）
+
+  // 读取播放进度（秒）。Folia getState() 返回 {song,state,position,duration}，单位秒。
+  function readProgress() {
+    try {
+      const st = folium.playback && typeof folium.playback.getState === 'function'
+        ? folium.playback.getState() : null;
+      if (!st) return null;
+      const pos = Number(st.position), dur = Number(st.duration);
+      if (!Number.isFinite(pos) || !Number.isFinite(dur) || dur <= 0) return null;
+      return { pos, dur, state: String(st.state || '') };
+    } catch (_) { return null; }
+  }
+
+  // 提前把「专辑下一首」加入播放列表：当前歌播到剩 PRE_ENQUEUE_SEC 秒时触发一次。
+  // Folia 没有「插到当前歌正后方」的可靠 API（replaceQueue 实测被宿主拒绝），
+  // 因此用官方 enqueue 追加到列表末尾；播完的衔接仍由原有 chain 检测兜底。
+  const PRE_ENQUEUE_SEC = 30;
+  function preEnqueueNext() {
+    if (!chain || chainBusy || disposed || pageAlbumIdx < 0 || page.style.display !== 'flex') return;
+    const key = chainLastKey || (chain.tracks[chain.idx] && ident(chain.tracks[chain.idx].s));
+    if (!key || preEnqueuedFor === key) return;      // 本首已入队过
+    const nextIdx = (chain.idx + 1) % chain.tracks.length;
+    const entry = chain.tracks[nextIdx];
+    if (!entry) return;
+    preEnqueuedFor = key;                             // 先置标记，避免重复
+    const r = enqueueQueueIndexes(folium, [findQueueIndex(entry.s)], [entry.s]);
+    if (r.ok > 0) {
+      const title = textOf(entry.s.title || entry.s.name) || '下一首';
+      setStatus(`已将下一首加入播放列表：${title}`);
+    } else {
+      preEnqueuedFor = '';                            // 入队失败，允许重试
+    }
+  }
 
   function currentKeyAndState() {
     let key = '', state = '';
@@ -933,17 +1634,9 @@ async function mountWall(folium, container, session) {
       const st = folium.playback && typeof folium.playback.getState === 'function'
         ? folium.playback.getState() : null;
       const s = st && (st.song || st.currentSong);
-      if (s) key = String(s.id ?? s.entityId ?? s.ref ?? `${s.title || s.name || ''}|${s.artist || ''}`);
+      if (s) key = ident(s);   // 与连播链 / 高亮用同一套稳定身份，避免 ref 重新生成时误判「换歌」
       state = String((st && st.state) || '');
     } catch (_) {}
-    if (!key) {
-      try {
-        const snap = folium.internals.stores.playback.getState();
-        const s = snap && snap.currentSong;
-        if (s) key = String(s.id ?? s.entityId ?? s.ref ?? `${s.title || s.name || ''}|${s.artist || ''}`);
-        state = String((snap && snap.state) || state);
-      } catch (_) {}
-    }
     return { key, state };
   }
 
@@ -956,17 +1649,24 @@ async function mountWall(folium, container, session) {
     try {
       const nextIdx = (chain.idx + 1) % chain.tracks.length;  // 最后一首 → 第一首
       const entry = chain.tracks[nextIdx];
-      const qi = findQueueIndex(entry.s);
-      if (qi < 0) { chain = null; return; }
+      let qi = findQueueIndex(entry.s);
+      if (qi < 0) {
+        // 队列刚被改过、身份对不上时按下标兜一次，仍限制在同一张专辑内，避免播错歌
+        const want = Number(entry.qi);
+        const q = readQueue(folium);
+        if (Number.isFinite(want) && q[want] && albumKeyOf(q[want]) === albumKeyOf(entry.s)) qi = want;
+      }
+      if (qi < 0) { chain = null; setStatus('自动播放中断：队列里已找不到下一首', true); return; }
       await playQueueIndex(folium, qi, entry.s);
       chain.idx = nextIdx;
       chainLastKey = ident(entry.s);
+      preEnqueuedFor = '';                       // 新的一首，重置「已提前入队」标记
       const cs = currentKeyAndState();
       chainLastState = cs.state || 'playing';
       lastPlayState = readPlayState();
       setArm(true, false);
       setCurTrack(nextIdx);
-      const title = entry.s.title || entry.s.name || '未知曲目';
+      const title = textOf(entry.s.title || entry.s.name) || '未知曲目';
       setStatus(`${reason || '自动播放下一首'}：${title}`);
     } catch (e) {
       setStatus(`自动播放失败：${friendlyError(e)}`, true);
@@ -986,9 +1686,11 @@ async function mountWall(folium, container, session) {
     // 宿主恰好切到了专辑内的另一首（例如队列顺序本就相邻）：跟随它，更新高亮与位置
     const inChain = chain.tracks.findIndex(e => ident(e.s) === key);
     if (inChain >= 0) {
+      const changed = key !== chainLastKey;
       chain.idx = inChain;
       chainLastKey = key;
       chainLastState = state || 'playing';
+      if (changed) preEnqueuedFor = '';          // 宿主切到本专辑另一首，重置入队标记
       setCurTrack(inChain);
       return;
     }
@@ -1022,7 +1724,14 @@ async function mountWall(folium, container, session) {
   // 轮询兜底：某些宿主只改状态不发事件，仍能同步唱臂、检测播完切歌。
   const armTimer = setInterval(() => {
     syncArmToPlayback();
-    if (chain && !chainBusy && Date.now() >= chainCooldown) void onChainSongChanged();
+    // 播放中且进入最后 PRE_ENQUEUE_SEC 秒 → 提前把下一首加入播放列表
+    if (chain && !chainBusy && Date.now() >= chainCooldown) {
+      const pr = readProgress();
+      if (pr && (pr.state === 'playing' || pr.state === 'buffering') && (pr.dur - pr.pos) <= PRE_ENQUEUE_SEC) {
+        preEnqueueNext();
+      }
+      void onChainSongChanged();
+    }
   }, 350);
   cleanup.fns.push(() => clearInterval(armTimer));
 
@@ -1130,7 +1839,7 @@ async function mountWall(folium, container, session) {
     if (e.key === 'ArrowRight') { setTarget(Math.round(target) + 1); closeFace(); }
     if (e.key === 'ArrowLeft') { setTarget(Math.round(target) - 1); closeFace(); }
   });
-  const onResize = () => { fitRoot(); fitCamera(); };
+  const onResize = () => { fitRoot(); fitCamera(); syncPageChrome(); if (page.style.display === 'flex') fitArm(); };
   const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null;
   if (ro) {
     ro.observe(root);
@@ -1142,7 +1851,15 @@ async function mountWall(folium, container, session) {
   } else on(window, 'resize', onResize);
 
   // ---------- 渲染循环 ----------
-  let raf = 0;
+  let raf = 0, armRaf = 0;
+  // 唱臂独立循环：仅详情页打开时渲染，缓动落下/抬起角度；关闭时跳过以省性能
+  function animateArm() {
+    armRaf = requestAnimationFrame(animateArm);
+    if (disposed || !armRenderer || page.style.display !== 'flex') return;
+    armCur += (armTarget - armCur) * .12;
+    armGroup.rotation.z = armCur;
+    armRenderer.render(armScene, armCamera);
+  }
   function halfExt(theta) { return (W * Math.abs(Math.cos(theta)) + T * Math.abs(Math.sin(theta))) / 2; }
   let lastCap = -1;
   let tintCur = new THREE.Color(0x161a1c), tintTarget = new THREE.Color(0x161a1c);
@@ -1241,12 +1958,14 @@ async function mountWall(folium, container, session) {
     if (loadEl.parentNode) loadEl.remove();   // 第一帧渲染出来立刻撤掉遮罩
   }
   animate();
+  if (armRenderer) animateArm();
 
   // ---------- 卸载 ----------
   // 注意顺序：baseDispose 负责置 disposed=true 并移除根节点/样式，
   // 这里不能先置 disposed，否则守卫会让 baseDispose 直接返回、根节点残留。
   return () => {
     cancelAnimationFrame(raf);
+    if (armRaf) cancelAnimationFrame(armRaf);
     if (ro) ro.disconnect();
     for (const [node, type, fn, opt] of listeners) {
       try { node.removeEventListener(type, fn, opt); } catch (_) {}
