@@ -6,7 +6,7 @@
 // 数据：仅使用公开的 folium.playback.getQueue() / getState() 接口。
 //       公开歌曲 DTO 的 album 是字符串（不是内部对象），且不包含封面/时长；
 //       因此按专辑名分组，在线歌曲通过公开的 folium.omni.describeSong/getAlbum 取封面。
-//       本地歌曲的公开 DTO 不含封面，按用户明确授权，使用只读桥接从宿主已有歌曲对象
+//       本地歌曲的公开 DTO 不含封面，使用只读桥接从宿主已有歌曲对象
 //       读取 localCoverAssetId（host 源码 local.resolveCoverUrl = Uh(localCoverAssetId, 512)），
 //       再拼成 folia-cover://asset/sha256%3A…?size=512；不修改该对象、队列、设置或文件。
 //       本地生成封面仅作兜底。
@@ -16,8 +16,8 @@
 //
 // 注意：Three.js 必须按需动态 import，不能顶层静态 import——
 // 静态 import 一旦失败，整个 client.mjs 都加载不了，activate 不会执行，
-// 首页标签根本不会出现，而且用户看不到任何提示。改成动态加载后，
-// 即使 Three.js 出问题，标签也在、页面里会显示具体错误。
+// 首页标签也就不会出现。改用动态加载后，即使 Three.js 出问题，
+// 标签仍在、页面里会显示具体错误。
 
 // ---- 内置示例封面（仅当队列里的真实专辑缺封面时兜底）----
 const SAMPLE = [
@@ -162,8 +162,8 @@ const COVER_ASSET_ID_RE = /^(sha256:)?[0-9a-f]{64}$/i;
 const localCoverProtocolUrl = (id, size = 512) =>
   `folia-cover://asset/${encodeURIComponent(id)}?size=${size}`;
 
-// 只读诊断：v30 起在原封面取不到时，把「桥接 / ref / 字段 / 来源 / 加载」四段状态
-// 直接写进副标题，这样下一次复现就能一眼看出卡在哪一步，不用再猜。
+// 只读诊断：原封面取不到时，把「桥接 / ref / 字段 / 来源 / 加载」四段状态
+// 直接写进副标题，便于定位卡在哪一步。
 const coverDiag = {
   bridge: 'pending',   // pending | ok | fail
   bridgeError: '',
@@ -273,7 +273,7 @@ async function findMountHostUrl() {
   return null;
 }
 
-// Folia 的公开歌曲 DTO 不包含本地封面。经用户明确同意，只导入宿主已经加载的
+// Folia 的公开歌曲 DTO 不包含本地封面。只读导入宿主已经加载的
 // FoliumMountHost 模块，调用它导出的 ref 解析函数（宿主自己的 hu = ref → 内部歌曲对象），
 // 读取现有歌曲对象上的封面信息。不访问 folium.internals、不扫描/修改全局 DOM，
 // 也不改写任何宿主状态。
